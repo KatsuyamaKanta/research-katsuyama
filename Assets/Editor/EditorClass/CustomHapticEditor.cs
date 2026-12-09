@@ -1,4 +1,4 @@
-using System.Collections;
+﻿using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEditor;
@@ -137,6 +137,13 @@ public class CustomHapticEditor
     private Vector3 targetBasePosition;
     private Vector3 deviceBasePosition;
     private bool hasMoveBase = false;
+    private Vector3 previousDevicePosition;
+    private Vector3 blockedDeviceOffset = Vector3.zero;
+    private const float moveScale = 0.1f;
+    private const float maxBlockedOffset = 5.0f;
+    // AB5: 実際の力ではなく、試験用アンカー変位の上限(mm)。
+    private const float ab5MaxAnchorOffset = 1.0f;
+    private double ab5NextAnchorLogTime;
     private bool isHapticControlEnabled = false;
     private bool isDeviceReady = false;
 
@@ -146,7 +153,8 @@ public class CustomHapticEditor
         None,
         Move,
         Scale,
-        Deform
+        Deform,
+        FaceDeform
     }
 
     private HapticControlMode controlMode = HapticControlMode.None;
@@ -189,6 +197,92 @@ public class CustomHapticEditor
     private float maxDeformMultiplier = 5.0f;
 
 
+    // FaceDeform V1: AB5の移動・接触処理とは独立した面伸縮
+    public enum DeformFace { Right, Left, Top, Bottom, Front, Back }
+    private DeformFace selectedFace = DeformFace.Top;
+    private bool hasFaceDeformBase;
+    private Vector3 faceBaseDevicePosition, faceBaseLocalScale, faceBaseWorldPosition;
+    private Vector3 faceAnchorLocalPosition, faceAnchorWorldPosition, faceWorldDirection;
+    private int faceDeformAxis;
+    private Vector3 faceLocalDirection;
+    private Quaternion faceViewRotation;
+    private Camera faceViewCamera;
+    public bool IsFaceDeforming => controlMode == HapticControlMode.FaceDeform && hasFaceDeformBase;
+
+    // 3組の対向面を視点の3軸に一対一で割り当てる。
+    private bool TryResolveViewFace(Transform t, Quaternion viewRotation,
+        DeformFace face, out Vector3 localDirection)
+    {
+        localDirection = Vector3.zero;
+        Vector3[] localAxes = { Vector3.right, Vector3.up, Vector3.forward };
+        Vector3[] viewAxes = { viewRotation * Vector3.right,
+            viewRotation * Vector3.up, viewRotation * Vector3.forward };
+        Vector3[] normals = new Vector3[3];
+        for (int i = 0; i < 3; i++)
+        {
+            normals[i] = t.worldToLocalMatrix.transpose.MultiplyVector(localAxes[i]).normalized;
+            if (IsInvalid(normals[i]) || normals[i].sqrMagnitude < 0.5f) return false;
+        }
+        int[,] permutations = { {0,1,2}, {0,2,1}, {1,0,2}, {1,2,0}, {2,0,1}, {2,1,0} };
+        float best = -1f;
+        int bestIndex = 0;
+        for (int p = 0; p < 6; p++)
+        {
+            float score = 0f;
+            for (int i = 0; i < 3; i++)
+                score += Mathf.Abs(Vector3.Dot(viewAxes[i], normals[permutations[p,i]]));
+            if (score > best + 0.000001f) { best = score; bestIndex = p; }
+        }
+        int viewAxis = (int)face / 2;
+        if (viewAxis < 0 || viewAxis > 2) return false;
+        int axis = permutations[bestIndex, viewAxis];
+        float sign = Vector3.Dot(viewAxes[viewAxis], normals[axis]) >= 0f ? 1f : -1f;
+        if ((int)face % 2 != 0) sign = -sign;
+        localDirection = localAxes[axis] * sign;
+        return true;
+    }
+
+    public void DrawFacePreview(SceneView view, DeformFace requestedFace)
+    {
+        if (visualizationMesh == null || view == null || view.camera == null) return;
+        // 操作中は開始時のSceneビューだけに固定された面を表示する。
+        if (IsFaceDeforming && view.camera != faceViewCamera) return;
+        Transform t = visualizationMesh.transform;
+        MeshFilter filter = visualizationMesh.GetComponent<MeshFilter>();
+        if (filter == null || filter.sharedMesh == null) return;
+        Vector3 direction;
+        if (IsFaceDeforming) direction = faceLocalDirection;
+        else if (!TryResolveViewFace(t, view.camera.transform.rotation, requestedFace, out direction)) return;
+        int axis = direction.x != 0f ? 0 : direction.y != 0f ? 1 : 2;
+        int u = (axis + 1) % 3, v = (axis + 2) % 3;
+        Bounds b = filter.sharedMesh.bounds;
+        Color previous = Handles.color;
+        try
+        {
+            for (int side = 0; side < 2; side++)
+            {
+                bool positive = (direction[axis] > 0f) == (side == 0);
+                Vector3[] corners = new Vector3[4];
+                for (int i = 0; i < 4; i++)
+                {
+                    Vector3 point = b.center;
+                    point[axis] = positive ? b.max[axis] : b.min[axis];
+                    point[u] = (i == 1 || i == 2) ? b.max[u] : b.min[u];
+                    point[v] = i >= 2 ? b.max[v] : b.min[v];
+                    corners[i] = t.TransformPoint(point);
+                }
+                Color edge = side == 0 ? new Color(1f, 0.55f, 0.1f) : new Color(0.2f, 0.8f, 0.4f);
+                Color fill = edge; fill.a = 0.18f;
+                Handles.DrawSolidRectangleWithOutline(corners, fill, edge);
+            }
+        }
+        finally { Handles.color = previous; }
+    }
+    private const float faceDeformSensitivity = 0.01f;
+    private const float minFaceDeformMultiplier = 0.2f;
+    private const float maxFaceDeformMultiplier = 5.0f;
+    private const float faceDeformDeadZone = 1.0f;
+
     public CustomHapticEditor(GameObject startingPosition, GameObject positionZero)
     {
         this.startingPosition = startingPosition;
@@ -208,6 +302,7 @@ public class CustomHapticEditor
         hasMoveBase = false;
         hasScaleBase = false;
         hasDeformBase = false;
+        hasFaceDeformBase = false;
 
         ContactPointsInfo.Clear();
 
@@ -252,6 +347,8 @@ public class CustomHapticEditor
 
         targetBasePosition = currentTargetPosition;
         deviceBasePosition = currentDevicePosition;
+        previousDevicePosition = currentDevicePosition;
+        blockedDeviceOffset = Vector3.zero;
 
         startingPosition.transform.position = visualizationMesh.transform.position;
         DeviceTransformRawWhenrefreshed = deviceBasePosition;
@@ -444,12 +541,133 @@ public class CustomHapticEditor
             return;
         }
 
+        if (controlMode == HapticControlMode.FaceDeform)
+        {
+            UpdateFaceDeformTransform();
+            return;
+        }
+
         if (controlMode == HapticControlMode.Move)
         {
-            UpdateTransform();
-            detectCollision();
-            SendContactpoints();
-            ContactPointsInfo.Clear();
+            UpdateRelativeMoveWithLegacyHaptics();
+        }
+    }
+
+    private void UpdateRelativeMoveWithLegacyHaptics()
+    {
+        if (visualizationMesh == null || collisionMesh == null ||
+            target == null || startingPosition == null ||
+            startingPosition == visualizationMesh)
+        {
+            DisconnectDevice();
+            return;
+        }
+
+        if (!hasMoveBase)
+        {
+            ResetMoveBase();
+            return;
+        }
+
+        Transform trans = visualizationMesh.transform;
+        Vector3 previousPosition = trans.position;
+        Quaternion previousRotation = trans.rotation;
+        Vector3 devicePosition = DeviceTransformRaw.ExtractPosition();
+        Vector3 deviceDelta = devicePosition - previousDevicePosition;
+        if (IsInvalid(devicePosition) || IsInvalid(deviceDelta) ||
+            IsInvalid(previousPosition) || IsInvalid(previousRotation) ||
+            IsInvalid(blockedDeviceOffset))
+        {
+            DisconnectDevice();
+            return;
+        }
+        previousDevicePosition = devicePosition;
+
+        Quaternion desiredRotation = DeviceTransformRaw.ExtractRotation();
+        if (IsInvalid(desiredRotation))
+            desiredRotation = previousRotation;
+
+        // Restore Ver.7's retreat handling: first consume accumulated error.
+        if (blockedDeviceOffset.sqrMagnitude > 1e-8f)
+        {
+            Vector3 blockedDirection = blockedDeviceOffset.normalized;
+            float retreat = -Vector3.Dot(deviceDelta, blockedDirection);
+            if (retreat > 0f)
+            {
+                float release = Mathf.Min(retreat, blockedDeviceOffset.magnitude);
+                blockedDeviceOffset -= blockedDirection * release;
+                deviceDelta += blockedDirection * release;
+            }
+        }
+        else
+        {
+            blockedDeviceOffset = Vector3.zero;
+        }
+
+        Vector3 desiredPosition = previousPosition + deviceDelta * moveScale;
+        if (IsInvalid(desiredPosition))
+        {
+            DisconnectDevice();
+            return;
+        }
+
+        Rigidbody body = collisionMesh.GetComponent<Rigidbody>();
+        if (body != null)
+            body.drag = 0f;
+
+        // Resolve the displayed pose with the unchanged Sweep functions.
+        try
+        {
+            Physics.SyncTransforms();
+            Vector3 resolvedPosition = ResolveMeshMovement(desiredPosition);
+            Quaternion resolvedRotation = ResolveMeshRotation(resolvedPosition, desiredRotation);
+            Vector3 residual = (desiredPosition - resolvedPosition) / moveScale;
+            blockedDeviceOffset = Vector3.ClampMagnitude(
+                blockedDeviceOffset + residual, maxBlockedOffset);
+            if (IsInvalid(blockedDeviceOffset) || IsInvalid(resolvedPosition) ||
+                IsInvalid(resolvedRotation))
+            {
+                DisconnectDevice();
+                return;
+            }
+
+            trans.SetPositionAndRotation(resolvedPosition, resolvedRotation);
+            Physics.SyncTransforms();
+
+            // Same release probe as Ver.7, at the actual displayed pose.
+            if (blockedDeviceOffset.sqrMagnitude > 1e-8f)
+            {
+                Vector3 dir = blockedDeviceOffset.normalized;
+                const float probeDistance = 0.002f;
+                Vector3 probe = ResolveMeshMovement(resolvedPosition + dir * probeDistance);
+                if (Vector3.Dot(probe - resolvedPosition, dir) >= probeDistance * 0.95f)
+                    blockedDeviceOffset = Vector3.zero;
+            }
+
+            // Keep the legacy contact path and coordinate conversion, but rebase
+            // its reference to the virtual requested pose for this update.
+            Vector3 virtualPosition = resolvedPosition + blockedDeviceOffset * moveScale;
+            startingPosition.transform.position = virtualPosition;
+            DeviceTransformRawWhenrefreshed = devicePosition;
+
+            try
+            {
+                trans.SetPositionAndRotation(virtualPosition, desiredRotation);
+                Physics.SyncTransforms();
+                detectCollision();
+                SendContactpoints();
+            }
+            finally
+            {
+                ContactPointsInfo.Clear();
+                trans.SetPositionAndRotation(resolvedPosition, resolvedRotation);
+                Physics.SyncTransforms();
+            }
+        }
+        catch
+        {
+            DisconnectDevice();
+            throw;
         }
     }
 
@@ -549,6 +767,124 @@ public class CustomHapticEditor
         Debug.Log("Touch変形操作を開始しました: " + visualizationMesh.name);
     }
 
+    // 固定面の中心をMeshのローカルBoundsから求める。
+    private bool ResetFaceDeformBase()
+    {
+        hasFaceDeformBase = false;
+        if (visualizationMesh == null || !isDeviceReady) return false;
+        Transform t = visualizationMesh.transform;
+        MeshFilter filter = visualizationMesh.GetComponent<MeshFilter>();
+        if (filter == null || filter.sharedMesh == null)
+        {
+            Debug.LogWarning("面変形にはMeshFilterが必要です。");
+            return false;
+        }
+        Vector3 scale = t.localScale;
+        if (IsInvalid(scale) || scale.x <= 0f || scale.y <= 0f || scale.z <= 0f)
+        {
+            Debug.LogWarning("面変形には正のScaleが必要です。");
+            return false;
+        }
+        Bounds bounds = filter.sharedMesh.bounds;
+        SceneView view = SceneView.lastActiveSceneView;
+        if (view == null || view.camera == null)
+        {
+            Debug.LogWarning("Sceneビューを開いてから面変形を開始してください。");
+            return false;
+        }
+        faceViewCamera = view.camera;
+        faceViewRotation = view.camera.transform.rotation;
+        Vector3 direction;
+        if (!TryResolveViewFace(t, faceViewRotation, selectedFace, out direction)) return false;
+        faceLocalDirection = direction;
+        faceDeformAxis = direction.x != 0f ? 0 : direction.y != 0f ? 1 : 2;
+
+        if (IsInvalid(bounds.size) || IsInvalid(bounds.center) || bounds.size[faceDeformAxis] <= 0.000001f)
+            return false;
+        Vector3 anchor = bounds.center;
+        anchor[faceDeformAxis] = direction[faceDeformAxis] > 0f
+            ? bounds.min[faceDeformAxis] : bounds.max[faceDeformAxis];
+        Vector3 worldDirection = t.TransformVector(direction);
+        if (IsInvalid(worldDirection) || worldDirection.sqrMagnitude < 1e-12f) return false;
+        double[] pos = new double[3];
+        getPosition(deviceIdentifier, pos);
+        faceBaseDevicePosition = DoubleArrayToVector3(pos);
+        faceBaseLocalScale = scale;
+        faceBaseWorldPosition = t.position;
+        faceAnchorLocalPosition = anchor;
+        faceAnchorWorldPosition = t.TransformPoint(anchor);
+        faceWorldDirection = worldDirection.normalized;
+        if (IsInvalid(faceBaseDevicePosition) || IsInvalid(faceBaseWorldPosition) ||
+            IsInvalid(faceAnchorWorldPosition)) return false;
+        hasFaceDeformBase = true;
+        return true;
+    }
+
+    public void StartFaceDeformControl(DeformFace face)
+    {
+        if (visualizationMesh == null || collisionMesh == null ||
+            visualizationMesh == startingPosition)
+        {
+            Debug.LogWarning("面変形の操作対象を選択してください。");
+            return;
+        }
+        if (!EnsureDeviceReady()) return;
+        StopHapticControl();
+        // 面変形では接触情報を送信しない。以前の接触を空にして反映する。
+        updateContactPointInfo(deviceIdentifier);
+        selectedFace = face;
+        if (!ResetFaceDeformBase())
+        {
+            Debug.LogWarning("面変形の基準を設定できません。");
+            return;
+        }
+        controlMode = HapticControlMode.FaceDeform;
+        isHapticControlEnabled = true;
+        Debug.Log("Touch面変形操作を開始しました: " + visualizationMesh.name + " / " + selectedFace);
+    }
+
+    private void UpdateFaceDeformTransform()
+    {
+        if (visualizationMesh == null || !hasFaceDeformBase)
+        {
+            StopHapticControl();
+            return;
+        }
+        Transform t = visualizationMesh.transform;
+        Vector3 delta = CurrentPosition - faceBaseDevicePosition;
+        if (IsInvalid(delta)) return;
+        // V2.1: 左右・前後の入力を反転し、上下は維持。開始時の視点の軸へ変換する。
+        Vector3 corrected = faceViewRotation * new Vector3(-delta.x, delta.y, -delta.z);
+        float movement = Vector3.Dot(corrected, faceWorldDirection);
+        if (float.IsNaN(movement) || float.IsInfinity(movement)) return;
+        if (Mathf.Abs(movement) < faceDeformDeadZone) movement = 0f;
+        float multiplier = Mathf.Clamp(1f + movement * faceDeformSensitivity,
+            minFaceDeformMultiplier, maxFaceDeformMultiplier);
+        Vector3 newScale = faceBaseLocalScale;
+        newScale[faceDeformAxis] *= multiplier;
+        if (IsInvalid(newScale)) return;
+        // 基準位置に戻す操作は不要。現在の固定面の位置との差を補正する。
+        Vector3 oldScale = t.localScale;
+        Vector3 oldPosition = t.position;
+        t.localScale = newScale;
+        Vector3 newPosition = t.position + faceAnchorWorldPosition - t.TransformPoint(faceAnchorLocalPosition);
+        if (IsInvalid(newPosition))
+        {
+            t.localScale = oldScale;
+            return;
+        }
+        t.position = newPosition;
+        if (oldScale.Equals(newScale) && oldPosition.Equals(newPosition)) return;
+        Physics.SyncTransforms();
+#if UNITY_EDITOR
+        EditorUtility.SetDirty(t);
+        PrefabUtility.RecordPrefabInstancePropertyModifications(t);
+        if (visualizationMesh.scene.IsValid() && visualizationMesh.scene.isLoaded)
+            UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(visualizationMesh.scene);
+        SceneView.RepaintAll();
+#endif
+    }
+
     public void StopHapticControl()
     {
         isHapticControlEnabled = false;
@@ -557,6 +893,7 @@ public class CustomHapticEditor
         hasMoveBase = false;
         hasScaleBase = false;
         hasDeformBase = false;
+        hasFaceDeformBase = false;
 
         ContactPointsInfo.Clear();
 
@@ -581,6 +918,9 @@ public class CustomHapticEditor
             case HapticControlMode.Deform:
                 return "Touch変形操作中";
 
+            case HapticControlMode.FaceDeform:
+                return "Touch面変形操作中（視点固定）: " + selectedFace;
+
             default:
                 return "停止中";
         }
@@ -600,6 +940,7 @@ public class CustomHapticEditor
             hasMoveBase = false;
             hasScaleBase = false;
             hasDeformBase = false;
+            hasFaceDeformBase = false;
 
             ContactPointsInfo.Clear();
 
@@ -728,6 +1069,586 @@ public class CustomHapticEditor
             newObjectPosition,
             newRotation
         );
+    }
+
+    private bool IsMeshOverlapping(
+    Vector3 checkPosition,
+    Quaternion checkRotation)
+    {
+        BoxCollider box =
+            visualizationMesh.GetComponent<BoxCollider>();
+
+        if (box == null)
+            return false;
+
+        Transform trans = visualizationMesh.transform;
+
+        Vector3 halfExtents = Vector3.Scale(
+            box.size * 0.5f,
+            trans.lossyScale
+        );
+
+        halfExtents = new Vector3(
+            Mathf.Abs(halfExtents.x),
+            Mathf.Abs(halfExtents.y),
+            Mathf.Abs(halfExtents.z)
+        );
+
+        // 現在のCollider中心のオフセット
+        Vector3 currentCenterOffset =
+            trans.TransformPoint(box.center)
+            - trans.position;
+
+        // 現在の回転から変更予定の回転への差
+        Quaternion rotationDelta =
+            checkRotation *
+            Quaternion.Inverse(trans.rotation);
+
+        // 変更予定の回転を反映したCollider中心
+        Vector3 centerOffset =
+            rotationDelta * currentCenterOffset;
+
+        Vector3 checkCenter =
+            checkPosition + centerOffset;
+
+        Collider[] nearbyColliders = Physics.OverlapBox(
+            checkCenter,
+            halfExtents,
+            checkRotation,
+            Physics.DefaultRaycastLayers,
+            QueryTriggerInteraction.Ignore
+        );
+
+        foreach (Collider other in nearbyColliders)
+        {
+            if (other == box)
+                continue;
+
+            if (!(other is MeshCollider))
+                continue;
+
+            Vector3 direction;
+            float distance;
+
+            bool overlapping = Physics.ComputePenetration(
+                box,
+                checkPosition,
+                checkRotation,
+                other,
+                other.transform.position,
+                other.transform.rotation,
+                out direction,
+                out distance
+            );
+
+            if (overlapping && distance > 0.000001f)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // 指定した位置・回転でのMeshとのめり込み量を取得
+    private Dictionary<Collider, float> GetMeshPenetrations(
+        Vector3 checkPosition,
+        Quaternion checkRotation)
+    {
+        Dictionary<Collider, float> penetrations =
+            new Dictionary<Collider, float>();
+
+        BoxCollider box =
+            visualizationMesh.GetComponent<BoxCollider>();
+
+        if (box == null)
+            return penetrations;
+
+        Transform trans = visualizationMesh.transform;
+
+        Vector3 halfExtents = Vector3.Scale(
+            box.size * 0.5f,
+            trans.lossyScale
+        );
+
+        halfExtents = new Vector3(
+            Mathf.Abs(halfExtents.x),
+            Mathf.Abs(halfExtents.y),
+            Mathf.Abs(halfExtents.z)
+        );
+
+        Vector3 currentCenterOffset =
+            trans.TransformPoint(box.center)
+            - trans.position;
+
+        Quaternion rotationDelta =
+            checkRotation *
+            Quaternion.Inverse(trans.rotation);
+
+        Vector3 checkCenter =
+            checkPosition +
+            rotationDelta * currentCenterOffset;
+
+        Collider[] nearbyColliders = Physics.OverlapBox(
+            checkCenter,
+            halfExtents,
+            checkRotation,
+            Physics.DefaultRaycastLayers,
+            QueryTriggerInteraction.Ignore
+        );
+
+        foreach (Collider other in nearbyColliders)
+        {
+            if (other == box)
+                continue;
+
+            if (!(other is MeshCollider))
+                continue;
+
+            Vector3 direction;
+            float distance;
+
+            bool overlapping = Physics.ComputePenetration(
+                box,
+                checkPosition,
+                checkRotation,
+                other,
+                other.transform.position,
+                other.transform.rotation,
+                out direction,
+                out distance
+            );
+
+            if (overlapping && distance > 0.000001f)
+            {
+                penetrations[other] = distance;
+            }
+        }
+
+        return penetrations;
+    }
+
+    // めり込んでいる状態からの離脱処理
+    private Vector3 ResolveMeshEscape(
+        Vector3 currentPosition,
+        Vector3 desiredPosition,
+        Quaternion rotation)
+    {
+        Dictionary<Collider, float> before =
+            GetMeshPenetrations(
+                currentPosition,
+                rotation
+            );
+
+        // Touchが要求している移動量
+        Vector3 delta =
+            desiredPosition - currentPosition;
+
+        if (delta.sqrMagnitude < 0.000000000001f)
+            return currentPosition;
+
+        // 急激な移動を防ぐため、
+        // 離脱時の移動量を小さく制限
+        const float maxEscapeStep = 0.001f;
+
+        Vector3 escapeDelta =
+            Vector3.ClampMagnitude(
+                delta,
+                maxEscapeStep
+            );
+
+        Vector3 candidatePosition =
+            currentPosition + escapeDelta;
+
+        Dictionary<Collider, float> after =
+            GetMeshPenetrations(
+                candidatePosition,
+                rotation
+            );
+
+        // 新しいめり込みや、
+        // 既存のめり込みの増加を禁止
+        foreach (KeyValuePair<Collider, float> pair in after)
+        {
+            float oldDepth;
+
+            if (!before.TryGetValue(
+                pair.Key,
+                out oldDepth))
+            {
+                return currentPosition;
+            }
+
+            if (pair.Value > oldDepth)
+            {
+                return currentPosition;
+            }
+        }
+
+        bool improved = false;
+
+        foreach (KeyValuePair<Collider, float> pair in before)
+        {
+            float newDepth;
+
+            if (!after.TryGetValue(
+                pair.Key,
+                out newDepth))
+            {
+                newDepth = 0f;
+            }
+
+            if (newDepth < pair.Value)
+            {
+                improved = true;
+            }
+        }
+
+        // めり込み量が減る場合だけ移動を許可
+        if (improved)
+        {
+            Debug.Log("Mesh拘束解除方向への移動を許可");
+
+            return candidatePosition;
+        }
+
+        return currentPosition;
+    }
+    private Vector3 ResolveMeshMovement(
+    Vector3 desiredPosition)
+    {
+        BoxCollider box =
+            visualizationMesh.GetComponent<BoxCollider>();
+
+        if (box == null)
+            return desiredPosition;
+
+        Transform trans = visualizationMesh.transform;
+
+        Vector3 currentPos = trans.position;
+        Quaternion rotation = trans.rotation;
+
+        Vector3 halfExtents = Vector3.Scale(
+            box.size * 0.5f,
+            trans.lossyScale
+        );
+
+        halfExtents = new Vector3(
+            Mathf.Abs(halfExtents.x),
+            Mathf.Abs(halfExtents.y),
+            Mathf.Abs(halfExtents.z)
+        );
+
+        Vector3 centerOffset =
+            trans.TransformPoint(box.center)
+            - currentPos;
+
+        // 通常のSweep用パラメータ
+        const float skinWidth = 0.001f;
+        const int maxIterations = 8;
+
+        // 衝突距離0の場合の判定用
+        const float zeroHitThreshold = 0.000001f;
+        const float zeroHitStep = 0.001f;
+
+        Vector3 remainingMove =
+            desiredPosition - currentPos;
+
+        Vector3 resolvedPosition = currentPos;
+        Vector3 lastSafePosition = currentPos;
+
+        // 実際にめり込んでいる場合
+        if (IsMeshOverlapping(currentPos, rotation))
+        {
+            return ResolveMeshEscape(
+                currentPos,
+                desiredPosition,
+                rotation
+            );
+        }
+
+        for (int iteration = 0;
+             iteration < maxIterations;
+             iteration++)
+        {
+            float moveDistance =
+                remainingMove.magnitude;
+
+            if (moveDistance < 0.000001f)
+                break;
+
+            Vector3 moveDirection =
+                remainingMove / moveDistance;
+
+            Vector3 castCenter =
+                resolvedPosition + centerOffset;
+
+            RaycastHit[] hits = Physics.BoxCastAll(
+                castCenter,
+                halfExtents,
+                moveDirection,
+                rotation,
+                moveDistance,
+                Physics.DefaultRaycastLayers,
+                QueryTriggerInteraction.Ignore
+            );
+
+            bool foundHit = false;
+
+            // 衝突距離0の検出用
+            bool foundZeroHit = false;
+
+            RaycastHit closestHit = new RaycastHit();
+
+            float closestDistance = moveDistance;
+
+            foreach (RaycastHit hit in hits)
+            {
+                if (hit.collider == box)
+                    continue;
+
+                if (!(hit.collider is MeshCollider))
+                    continue;
+
+                // -----------------------------
+                // 衝突距離0は通常の衝突と分離
+                // -----------------------------
+                if (hit.distance <= zeroHitThreshold)
+                {
+                    foundZeroHit = true;
+                    continue;
+                }
+
+                float moveDot = Vector3.Dot(
+                    moveDirection,
+                    hit.normal
+                );
+
+                // 表面から離れる方向は許可
+                if (moveDot >= -0.0001f)
+                    continue;
+
+                if (hit.distance <= closestDistance)
+                {
+                    closestDistance = hit.distance;
+                    closestHit = hit;
+                    foundHit = true;
+                }
+            }
+
+            // =================================
+            // 衝突距離0専用の処理
+            // =================================
+            if (foundZeroHit)
+            {
+                // 大きな移動を禁止する
+                float stepDistance = Mathf.Min(
+                    moveDistance,
+                    zeroHitStep
+                );
+
+                // 他に通常の衝突があれば
+                // その衝突距離も考慮する
+                if (foundHit)
+                {
+                    stepDistance = Mathf.Min(
+                        stepDistance,
+                        Mathf.Max(
+                            0f,
+                            closestDistance - skinWidth
+                        )
+                    );
+                }
+
+                if (stepDistance < 0.000001f)
+                    break;
+
+                Vector3 stepMove =
+                    moveDirection * stepDistance;
+
+                Vector3 candidatePosition =
+                    resolvedPosition + stepMove;
+
+                // 実際に重なる位置への移動は禁止
+                if (IsMeshOverlapping(
+                    candidatePosition,
+                    rotation))
+                {
+                    return lastSafePosition;
+                }
+
+                // 重なっていなければ移動を許可
+                resolvedPosition = candidatePosition;
+                lastSafePosition = resolvedPosition;
+
+                // 残りの移動量を再判定
+                remainingMove -= stepMove;
+
+                continue;
+            }
+
+            // =================================
+            // 衝突がない場合
+            // =================================
+            if (!foundHit)
+            {
+                Vector3 candidatePosition =
+                    resolvedPosition + remainingMove;
+
+                if (IsMeshOverlapping(
+                    candidatePosition,
+                    rotation))
+                {
+                    return lastSafePosition;
+                }
+
+                resolvedPosition = candidatePosition;
+                lastSafePosition = resolvedPosition;
+
+                break;
+            }
+
+            // =================================
+            // 通常のSweep and Slide
+            // =================================
+            float allowedDistance = Mathf.Max(
+                0f,
+                closestDistance - skinWidth
+            );
+
+            Vector3 allowedMove =
+                moveDirection * allowedDistance;
+
+            Vector3 nextPosition =
+                resolvedPosition + allowedMove;
+
+            if (IsMeshOverlapping(
+                nextPosition,
+                rotation))
+            {
+                return lastSafePosition;
+            }
+
+            resolvedPosition = nextPosition;
+            lastSafePosition = resolvedPosition;
+
+            Vector3 leftoverMove =
+                remainingMove - allowedMove;
+
+            float inwardAmount = Vector3.Dot(
+                leftoverMove,
+                closestHit.normal
+            );
+
+            // Mesh内部への移動成分を除去
+            if (inwardAmount < 0f)
+            {
+                leftoverMove -=
+                    closestHit.normal * inwardAmount;
+            }
+
+            if ((leftoverMove - remainingMove)
+                .sqrMagnitude < 0.000000000001f)
+            {
+                break;
+            }
+
+            remainingMove = leftoverMove;
+        }
+
+        // 最終位置の安全確認
+        if (IsMeshOverlapping(
+            resolvedPosition,
+            rotation))
+        {
+            return lastSafePosition;
+        }
+
+        return resolvedPosition;
+    }
+
+    // Meshとの接触を考慮した回転処理
+    private Quaternion ResolveMeshRotation(
+        Vector3 checkPosition,
+        Quaternion desiredRotation)
+    {
+        Transform trans = visualizationMesh.transform;
+
+        Quaternion currentRotation = trans.rotation;
+
+        BoxCollider box =
+            visualizationMesh.GetComponent<BoxCollider>();
+
+        if (box == null)
+        {
+            return desiredRotation;
+        }
+
+        // 現在の回転状態が安全か確認
+        if (IsMeshOverlapping(
+            checkPosition,
+            currentRotation))
+        {
+            return currentRotation;
+        }
+
+        // 現在の角度と希望する角度との差
+        float angle = Quaternion.Angle(
+            currentRotation,
+            desiredRotation
+        );
+
+        // 回転量が十分小さい場合
+        if (angle < 0.0001f)
+        {
+            return currentRotation;
+        }
+
+        // 1回の判定で回転させる最大角度
+        const float rotationStepAngle = 1.0f;
+
+        // 必要な分割数
+        int steps = Mathf.Max(
+            1,
+            Mathf.CeilToInt(
+                angle / rotationStepAngle
+            )
+        );
+
+        // 最後に確認できた安全な回転
+        Quaternion lastSafeRotation =
+            currentRotation;
+
+        for (int i = 1; i <= steps; i++)
+        {
+            float t = (float)i / steps;
+
+            // 回転途中の姿勢
+            Quaternion candidateRotation =
+                Quaternion.Slerp(
+                    currentRotation,
+                    desiredRotation,
+                    t
+                );
+
+            // 回転後の姿勢でMeshと重なるか確認
+            bool overlapping =
+                IsMeshOverlapping(
+                    checkPosition,
+                    candidateRotation
+                );
+
+            // 重なった場合は直前の安全な姿勢を返す
+            if (overlapping)
+            {
+                return lastSafeRotation;
+            }
+
+            // 安全な姿勢を保存
+            lastSafeRotation = candidateRotation;
+        }
+
+        return lastSafeRotation;
     }
 
     private void UpdateScaleTransform()
@@ -927,77 +1848,9 @@ public class CustomHapticEditor
                 currentPenetrationDistance = distance;
                 currentPenetrationDirection = direction;
 
-                if (getAttachedColliderType(other) == colliderTypes.Mesh)
-                {
-                    MeshCollider meshCollider = other as MeshCollider;
-
-                    if (meshCollider != null)
-                    {
-                        MeshSDF meshSdf = new MeshSDF(meshCollider);
-
-                        Vector3 closestPoint;
-                        Vector3 meshNormal;
-
-                        meshSdf.SignedDistance(
-                            visualizationMesh.transform.position,
-                            out closestPoint,
-                            out meshNormal
-                        );
-
-                        // 念のため正規化
-                        meshNormal.Normalize();
-
-                        // MeshSDFの法線が反対向きの場合、
-                        // ComputePenetrationの方向と同じ向きに揃える
-                        if (Vector3.Dot(meshNormal, direction) < 0f)
-                        {
-                            meshNormal = -meshNormal;
-                        }
-
-                        // 前回の法線が存在する場合
-                        if (hasLastMeshCorrectionNormal)
-                        {
-                            float dot = Vector3.Dot(
-                                lastMeshCorrectionNormal,
-                                meshNormal
-                            );
-
-                            // 法線が突然大きく変化した場合
-                            if (dot < 0.5f)
-                            {
-                                // 前回の法線を維持
-                                meshNormal = lastMeshCorrectionNormal;
-                            }
-                            else
-                            {
-                                // 少しずつ新しい法線へ追従
-                                meshNormal = Vector3.Slerp(
-                                    lastMeshCorrectionNormal,
-                                    meshNormal,
-                                    0.2f
-                                ).normalized;
-                            }
-                        }
-
-                        // 今回の法線を保存
-                        lastMeshCorrectionNormal = meshNormal;
-                        hasLastMeshCorrectionNormal = true;
-
-                        // direction * distance ではなく
-                        // Meshの安定した法線方向へ押し戻す
-                        Vector3 correction =
-                            meshNormal * distance;
-
-                        visualizationMesh.transform.position += correction;
-                    }
-                }
-                else
-                {
-                    // Box / Sphere / Capsule は今まで通り
-                    visualizationMesh.transform.position +=
-                        direction * distance;
-                }
-
+                // AB3: 仮想姿勢の補正方向を今回の接触法線に統一する。
+                // 前の面の法線で押し戻さない。
+                visualizationMesh.transform.position += direction * distance;
 
                 isHitColliderOverlapped = true;
 
@@ -1099,7 +1952,8 @@ public class CustomHapticEditor
             
             //Debug.Log("tempPositionFromStartingPosition      " + CubesurfacePositionFromStartingPosition);
             Vector3 AnchoredPosition = Adjustposition + DeviceTransformRawWhenrefreshed+ (CubesurfacePositionFromStartingPosition * 10f);
-            setAnchorPosition(deviceIdentifier, Vector3ToDoubleArray(AnchoredPosition));
+            Vector3 anchorToSend = SelectAB5Anchor(AnchoredPosition);
+            setAnchorPosition(deviceIdentifier, Vector3ToDoubleArray(anchorToSend));
             Debug.Log("Cubesurfaceposition   " + CubeSurfacePosition);
             Debug.Log("CubesurfacePositionFromStartingPosition" + CubesurfacePositionFromStartingPosition);
             Debug.Log("visualization" + visualizationMesh.transform.position);
@@ -1114,6 +1968,59 @@ public class CustomHapticEditor
         }
     }
 
+
+    // AB5: AB3のアンカーの符号を保存し、Sweepの法線成分だけを利用する。
+    // 単一接触で有効な投影が得られた場合だけ置き換える。
+    // 接触情報の生成・DLL送信順序はAB3から変更しない。
+    private Vector3 SelectAB5Anchor(Vector3 legacyAnchor)
+    {
+        if (ContactPointsInfo.Count != 1 || startingPosition == null)
+            return legacyAnchor;
+
+        Vector3 devicePosition = DeviceTransformRawWhenrefreshed + Adjustposition;
+        Vector3 localOffset = startingPosition.transform.InverseTransformVector(blockedDeviceOffset);
+        Vector3 normal = ContactPointsInfo[0].Normal;
+        if (IsInvalid(devicePosition) || IsInvalid(legacyAnchor) ||
+            IsInvalid(localOffset) || IsInvalid(normal) || normal.sqrMagnitude < 1e-8f)
+            return legacyAnchor;
+
+        normal.Normalize();
+        Vector3 legacyError = devicePosition - legacyAnchor;
+        float legacySigned = Vector3.Dot(legacyError, normal);
+        float sweepDot = Vector3.Dot(localOffset, normal);
+        if (float.IsNaN(legacySigned) || float.IsInfinity(legacySigned) ||
+            float.IsNaN(sweepDot) || float.IsInfinity(sweepDot))
+            return legacyAnchor;
+
+        Vector3 result = legacyAnchor;
+        bool useSweep = sweepDot > 0.0001f && Mathf.Abs(legacySigned) > 0.0001f;
+        if (useSweep)
+        {
+            // AB3で確認された符号を保持し、変位を増やさない。
+            float distance = Mathf.Min(sweepDot,
+                Mathf.Min(Mathf.Abs(legacySigned), ab5MaxAnchorOffset));
+            float signedDistance = Mathf.Sign(legacySigned) * distance;
+            result = devicePosition - normal * signedDistance;
+        }
+
+        double now = EditorApplication.timeSinceStartup;
+        if (now >= ab5NextAnchorLogTime)
+        {
+            ab5NextAnchorLogTime = now + 0.25;
+            Vector3 sentError = devicePosition - result;
+            Debug.Log("[AB5 Anchor]" +
+                "\nMode = " + (useSweep ? "Sweep / AB3 sign" : "AB3 fallback") +
+                "\nContact = " + ContactPointsInfo[0].ColliderName +
+                "\nSweep offset(mm) = " + blockedDeviceOffset.magnitude.ToString("F4") +
+                "\nSweep dot(mm) = " + sweepDot.ToString("F4") +
+                "\nAB3 normal error(mm) = " + legacySigned.ToString("F4") +
+                "\nAB5 normal error(mm) = " + Vector3.Dot(sentError, normal).ToString("F4") +
+                "\nAB3 anchor error(mm) = " + legacyError.magnitude.ToString("F4") +
+                "\nAB5 anchor error(mm) = " + sentError.magnitude.ToString("F4") +
+                "\nNormal = " + normal.ToString("F4"));
+        }
+        return result;
+    }
 
     public void UpdateCollision(Collider hitCollider)
     {
@@ -1283,29 +2190,7 @@ public class CustomHapticEditor
                                 out normal
                             );
 
-                            if (hasLastMeshContact)
-                            {
-                                float contactMove =
-                                    Vector3.Distance(cp, lastMeshContactWorld);
-
-                                float normalDot =
-                                    Vector3.Dot(
-                                        normal.normalized,
-                                        lastMeshNormalWorld.normalized
-                                    );
-
-                                // 明らかに別面へ飛んだと判断
-                                if (contactMove > 0.05f &&
-                                    normalDot < 0.3f)
-                                {
-                                    cp = lastMeshContactWorld;
-                                    normal = lastMeshNormalWorld;
-                                }
-                            }
-                            lastMeshContactWorld = cp;
-                            lastMeshNormalWorld = normal;
-                            hasLastMeshContact = true;
-
+                            // AB3: 過去の面の接触点に固定せず、今回の最近傍点を使う。
                             collisionPoint = cp;
 
                         }

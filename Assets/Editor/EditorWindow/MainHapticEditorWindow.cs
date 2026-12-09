@@ -1,4 +1,4 @@
-using System.Collections;
+﻿using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEditor;
@@ -16,6 +16,8 @@ public class MainHapticEditorWindow : EditorWindow
     // デバッグログ用
     private List<string> debugLogs = new List<string>();
     private Vector2 scrollPos;
+    private bool showFacePreview = true;
+    private CustomHapticEditor.DeformFace selectedDeformFace = CustomHapticEditor.DeformFace.Top;
 
     [MenuItem("Window/CustomEditor/MainHaptic")]
     public static void ShowWindow()
@@ -33,6 +35,7 @@ public class MainHapticEditorWindow : EditorWindow
         }
         custom = new CustomHapticEditor(startingPosition, positionZero);
         EditorApplication.update += Update;
+        SceneView.duringSceneGui += OnFaceSceneGUI;
 
         DebugToEditor("エディタが有効になりました");
     }
@@ -40,6 +43,14 @@ public class MainHapticEditorWindow : EditorWindow
     public void OnDisable()
     {
         EditorApplication.update -= Update;
+        SceneView.duringSceneGui -= OnFaceSceneGUI;
+        SceneView.RepaintAll();
+
+        if (custom != null)
+        {
+            custom.DisconnectDevice();
+        }
+
         DebugToEditor("エディタが無効になりました");
     }
 
@@ -67,6 +78,12 @@ public class MainHapticEditorWindow : EditorWindow
 
         DebugToEditor("選択変更によりTouch操作を停止しました");
         Repaint();
+    }
+
+    private void OnFaceSceneGUI(SceneView view)
+    {
+        if (custom != null && (showFacePreview || custom.IsFaceDeforming) && Event.current.type == EventType.Repaint)
+            custom.DrawFacePreview(view, selectedDeformFace);
     }
 
     private void OnGUI()
@@ -106,6 +123,22 @@ public class MainHapticEditorWindow : EditorWindow
             DebugToEditor("Touch変形操作を開始しました");
         }
 
+        GUILayout.Space(6);
+
+        GUILayout.Label("面変形（Sceneビュー基準）", EditorStyles.boldLabel);
+        EditorGUI.BeginChangeCheck();
+        showFacePreview = EditorGUILayout.Toggle("面のプレビュー", showFacePreview);
+        string[] faceNames = { "右面", "左面", "上面", "下面", "奥側", "手前側" };
+        EditorGUI.BeginDisabledGroup(custom.IsFaceDeforming);
+        selectedDeformFace = (CustomHapticEditor.DeformFace)EditorGUILayout.Popup(
+            "変形対象面", (int)selectedDeformFace, faceNames);
+        EditorGUI.EndDisabledGroup();
+        if (EditorGUI.EndChangeCheck()) SceneView.RepaintAll();
+        EditorGUILayout.HelpBox("オレンジ：変形面 / 緑：固定面。開始時の視点を固定します。", MessageType.Info);
+        if (GUILayout.Button("Touchで面変形開始", largeButtonStyle))
+        {
+            custom.StartFaceDeformControl(selectedDeformFace);
+        }
         GUILayout.Space(6);
 
         if (GUILayout.Button("Touch操作停止", largeButtonStyle))
